@@ -99,6 +99,8 @@ class MCMC(CovmatSampler):
     measure_speeds: bool
     oversample_thin: int
     oversample_power: float
+    # None or 1: one chain per process. >1: that many chains in this process.
+    n_chains: int | None
 
     def set_instance_defaults(self):
         """Ensure that checkpoint attributes are initialized correctly."""
@@ -107,6 +109,7 @@ class MCMC(CovmatSampler):
         self.converged = False
         self.mpi_size = None
         self.Rminus1_last = np.inf
+        self._batched_chains = False
 
     def initialize(self):
         """
@@ -115,6 +118,11 @@ class MCMC(CovmatSampler):
         """
         if not self.model.prior.d():
             raise LoggedError(self.log, "No parameters being varied for sampler")
+        if int(self.n_chains or 1) > 1:
+            from cobaya.samplers.mcmc.batch_chains import initialize_batched
+
+            initialize_batched(self)
+            return
         self.log.debug("Initializing")
         if self.callback_every is None:
             self.callback_every = self.learn_every
@@ -452,6 +460,11 @@ class MCMC(CovmatSampler):
         """
         Runs the sampler.
         """
+        if getattr(self, "_batched_chains", False):
+            from cobaya.samplers.mcmc.batch_chains import run_batched
+
+            run_batched(self)
+            return
         self.mpi_info(
             "Sampling!"
             + (
@@ -1124,6 +1137,10 @@ class MCMC(CovmatSampler):
                 "Keep that in mind when operating on them, or detemper (in-place) with "
                 "products()['sample'].reset_temperature()'."
             )
+        if getattr(self, "_batched_chains", False):
+            from cobaya.samplers.mcmc.batch_chains import batched_samples
+
+            return batched_samples(self, combined, skip_samples, to_getdist)
         collection = self.collection.skip_samples(skip_samples, inplace=False)
         if not (to_getdist or combined):
             return collection

@@ -73,6 +73,10 @@ callback_every:  # default: every checkpoint
 # ------------
 # NB: in parallel runs, only works until to the first proposer covmat update.
 seed:  # integer between 0 and 2**32 - 1
+# Chains inside this process. null or 1 keeps one chain per process, which is
+# what `mpirun -np N` uses. Set to 4 (or more) on one TPU/GPU: the chains share
+# a single float32 batched posterior evaluation instead of one process each.
+n_chains:
 # DEPRECATED
 # ----------------
 check_every:  # now it is learn_every
