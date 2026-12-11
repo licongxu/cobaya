@@ -28,6 +28,7 @@ earlier accepts, so the four chains would not be one batch.
 from __future__ import annotations
 
 import datetime
+import time
 
 import numpy as np
 from numpy.random import SeedSequence, default_rng
@@ -279,7 +280,10 @@ def run_batched(sampler) -> None:
     chains: list[_Chain] = sampler._chains
     posterior: JaxBatchPosterior = sampler._jax_posterior
     sampler.n_steps_raw = 0
-    last_output = 0.0
+    output_every_sec = (
+        float(sampler.output_every.value) if sampler.output_every.unit else 0.0
+    )
+    last_output = time.monotonic() - output_every_sec
     sampler.log.info(
         "Sampling %d chains in this process.",
         len(chains),
@@ -290,9 +294,9 @@ def run_batched(sampler) -> None:
     ):
         _step(sampler, chains, posterior)
         sampler.n_steps_raw += 1
-        if sampler.output_every.unit:
-            now = datetime.datetime.now().timestamp()
-            if now >= last_output + sampler.output_every.value:
+        if output_every_sec:
+            now = time.monotonic()
+            if now >= last_output + output_every_sec:
                 for chain in chains:
                     chain.collection.out_update()
                 last_output = now

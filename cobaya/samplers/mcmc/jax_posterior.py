@@ -77,7 +77,10 @@ class JaxBatchPosterior:
                 like_entries.append((False, _bind_likelihood(model, like, sampled)))
         prior_logp = _prior_logp(model)
         self.provides_derived = any(is_full for is_full, _ in like_entries)
+        self._n_likes = len(like_entries)
         self._expected_derived = len(list(model.parameterization.derived_params()))
+        self._device_put = jax.device_put
+        self._device_get = jax.device_get
 
         def one(x):
             logprior = prior_logp(x)
@@ -87,7 +90,9 @@ class JaxBatchPosterior:
                 if is_full:
                     loglike_i, derived_i = fn(x)
                     parts.append(loglike_i)
-                    derived_parts.append(jnp.atleast_1d(jnp.asarray(derived_i, dtype=jnp.float32)))
+                    derived_parts.append(
+                        jnp.atleast_1d(jnp.asarray(derived_i, dtype=jnp.float32))
+                    )
                 else:
                     parts.append(fn(x))
             if derived_parts:
@@ -106,7 +111,11 @@ class JaxBatchPosterior:
                 loglike = jnp.float32(0.0)
             finite = jnp.isfinite(logprior) & jnp.isfinite(loglike)
             logpost = jnp.where(finite, logprior + loglike, jnp.float32(-jnp.inf))
-            return logpost, logprior, loglikes, derived
+            # Pack outputs into a single contiguous array so each step issues one
+            # device-to-host transfer instead of four.
+            return jnp.concatenate(
+                [logpost[None], logprior[None], loglikes, derived]
+            )
 
         self._fn = jax.jit(jax.vmap(one))
         self.last_derived = None
@@ -117,8 +126,6 @@ class JaxBatchPosterior:
         self.last_platforms: tuple[str, ...] = ()
 
     def __call__(self, points: np.ndarray):
-        import jax
-
         points = np.asarray(points, dtype=np.float32)
         if points.ndim != 2:
             raise LoggedError(
@@ -127,20 +134,23 @@ class JaxBatchPosterior:
                 "Got shape %s.",
                 points.shape,
             )
-        x = jax.device_put(points, self.device)
-        logpost, logprior, loglikes, derived = self._fn(x)
+        x = self._device_put(points, self.device)
+        packed = self._fn(x)
         self.n_evaluations += 1
         self.points_evaluated += int(points.shape[0])
         self.last_batch_shape = tuple(int(n) for n in points.shape)
-        self.last_dtype = np.dtype(logpost.dtype)
-        self.last_platforms = tuple(
-            sorted({device.platform for device in logpost.devices()})
-        )
-        logpost_h, logprior_h, loglikes_h, derived_h = jax.device_get(
-            (logpost, logprior, loglikes, derived)
-        )
+        self.last_dtype = np.dtype(packed.dtype)
+        if not self.last_platforms:
+            self.last_platforms = tuple(
+                sorted({device.platform for device in packed.devices()})
+            )
+        packed_np = np.asarray(self._device_get(packed), dtype=np.float64)
+        like_end = 2 + self._n_likes
+        logpost_np = packed_np[:, 0]
+        logpriors_np = packed_np[:, 1:2]
+        loglikes_np = packed_np[:, 2:like_end]
         if self.provides_derived:
-            derived_np = np.asarray(derived_h, dtype=np.float64)
+            derived_np = packed_np[:, like_end:]
             if derived_np.shape[-1] != self._expected_derived:
                 raise LoggedError(
                     self.model.log,
@@ -151,11 +161,6 @@ class JaxBatchPosterior:
             self.last_derived = derived_np
         else:
             self.last_derived = None
-        logpost_np = np.asarray(logpost_h, dtype=np.float64)
-        logpriors_np = np.asarray(logprior_h, dtype=np.float64)[:, None]
-        loglikes_np = np.asarray(loglikes_h, dtype=np.float64)
-        if loglikes_np.ndim == 1:
-            loglikes_np = loglikes_np[:, None]
         return logpost_np, logpriors_np, loglikes_np
 
 
