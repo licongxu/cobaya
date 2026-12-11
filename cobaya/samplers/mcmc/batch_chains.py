@@ -45,7 +45,7 @@ from cobaya.log import LoggedError
 from cobaya.model import LogPosterior
 from cobaya.samplers.mcmc.jax_posterior import JaxBatchPosterior
 from cobaya.samplers.mcmc.proposal import BlockedProposer
-from cobaya.tools import NumberWithUnits
+from cobaya.tools import NumberWithUnits, choleskyL_corr, cov_to_std_and_corr
 
 
 def metropolis_accept_batch(
@@ -101,13 +101,11 @@ class _Chain:
         self.burn_in_left = 0
         self.prior_rejections = 0
 
-    def n_accepted(self, sampler) -> int:
+    def n_accepted(self, sampler, burn_in: bool = False) -> int:
         """Same count :meth:`MCMC.n` would report for this chain."""
-        extra = 0
-        if sampler.burn_in:
-            extra = (
-                sampler.burn_in.value - self.burn_in_left // self.point.output_thin + 1
-            )
+        if not burn_in or not sampler.burn_in:
+            return len(self.collection)
+        extra = sampler.burn_in.value - self.burn_in_left // self.point.output_thin + 1
         return len(self.collection) + extra
 
 
@@ -227,6 +225,19 @@ def initialize_batched(sampler) -> None:
     sampler.progress = DataFrame(
         columns=["N", "timestamp", "acceptance_rate", "Rminus1", "Rminus1_cl"]
     )
+    if sampler.output and not sampler.output.is_resuming():
+        header_fmt = {"N": 6 * " " + "N", "timestamp": 17 * " " + "timestamp"}
+        with open(sampler.progress_filename(), "w", encoding="utf-8") as progress_file:
+            progress_file.write(
+                "# "
+                + " ".join(
+                    [
+                        header_fmt.get(col, ((7 + 8) - len(col)) * " " + col)
+                        for col in sampler.progress.columns
+                    ]
+                )
+                + "\n"
+            )
     sampler._derived_names = list(sampler.model.parameterization.derived_params())
     sampler.log.info(
         "Batched MCMC: %d chains, one process. Posterior is one float32 batch on %s.",
@@ -243,6 +254,8 @@ def _sync_logp_to_device(sampler, chains: list[_Chain]) -> None:
     _logpost, logpriors, loglikes = posterior(points)
     for i, chain in enumerate(chains):
         derived = chain.point.results.derived
+        if posterior.provides_derived:
+            derived = posterior.last_derived[i]
         chain.point.add(
             chain.point.values,
             _row_to_logposterior(logpriors[i], loglikes[i], derived),
@@ -310,11 +323,35 @@ def _step(sampler, chains: list[_Chain], posterior: JaxBatchPosterior) -> None:
     draws = np.array([chain.rng.standard_exponential() for chain in chains])
     accept = metropolis_accept_batch(logpost, current, draws, sampler.temperature)
     for i, chain in enumerate(chains):
-        results = _row_to_logposterior(logpriors[i], loglikes[i], [])
-        if accept[i] and sampler._derived_names and np.isfinite(logpost[i]):
-            host = sampler.model.logposterior(stacked[i])
-            results = _row_to_logposterior(logpriors[i], loglikes[i], host.derived)
-        _accept_or_reject(sampler, chain, bool(accept[i]), stacked[i], results)
+        if accept[i]:
+            derived = []
+            if sampler._derived_names and np.isfinite(logpost[i]):
+                if posterior.provides_derived:
+                    derived = posterior.last_derived[i]
+                else:
+                    derived = sampler.model.logposterior(stacked[i]).derived
+            results = _row_to_logposterior(logpriors[i], loglikes[i], derived)
+            _accept_or_reject(sampler, chain, True, stacked[i], results)
+        else:
+            prior_rejected = not bool(np.all(np.isfinite(logpriors[i])))
+            _reject(sampler, chain, prior_rejected)
+
+
+def _reject(sampler, chain: _Chain, prior_rejected: bool) -> None:
+    chain.point.weight += 1
+    if prior_rejected:
+        chain.prior_rejections += 1
+    max_tries_now = sampler.max_tries.value * (1 + 9 * int(chain.burn_in_left > 0))
+    if chain.point.weight - chain.prior_rejections > max_tries_now:
+        chain.collection.out_update()
+        raise LoggedError(
+            sampler.log,
+            "Chain %s stuck for %d attempts at %s. "
+            "Widen the reference point or the proposal, or raise max_tries.",
+            chain.collection.name,
+            max_tries_now,
+            chain.point,
+        )
 
 
 def _accept_or_reject(sampler, chain: _Chain, accept: bool, trial, results: LogPosterior):
@@ -346,6 +383,40 @@ def _accept_or_reject(sampler, chain: _Chain, accept: bool, trial, results: LogP
             max_tries_now,
             chain.point,
         )
+
+
+def _proposal_covariance(cov: np.ndarray):
+    """Return a covariance ``BlockedProposer`` will accept, or None.
+
+    Checks positive-definiteness in correlation units (scale-invariant), so
+    parameters spanning many orders of magnitude (e.g. ``A_s ~ 1e-9`` alongside
+    O(1) nuisance amplitudes) do not fail due to unnormalized eigenvalue roundoff.
+    A matrix with a genuinely negative correlation eigenvalue is refused.
+    """
+    cov = np.asarray(0.5 * (cov + cov.T), dtype=np.float64)
+    if not np.all(np.isfinite(cov)):
+        return None
+    diag = np.diag(cov)
+    if not np.all(diag > 0):
+        return None
+    std, corr = cov_to_std_and_corr(cov)
+    try:
+        vals = np.linalg.eigvalsh(corr)
+    except np.linalg.LinAlgError:
+        return None
+    if not np.all(np.isfinite(vals)) or float(np.min(vals)) < -1e-6:
+        return None
+    min_val = float(np.min(vals))
+    if min_val <= 1e-12:
+        eps = max(1e-12, -2.0 * min_val)
+        fixed = cov + np.diag(diag * eps)
+    else:
+        fixed = cov
+    try:
+        choleskyL_corr(fixed)
+    except np.linalg.LinAlgError:
+        return None
+    return fixed
 
 
 def _learn(sampler, chains: list[_Chain]) -> None:
@@ -413,7 +484,7 @@ def _learn(sampler, chains: list[_Chain]) -> None:
         try:
             bounds = []
             for chain in chains:
-                first = int(chain.n_accepted(sampler) / 2)
+                first = len(chain.collection) // 2
                 samples = chain.collection._sampled_to_getdist(first=first, tempered=True)
                 bounds.append(
                     np.array(
@@ -445,15 +516,23 @@ def _learn(sampler, chains: list[_Chain]) -> None:
         elif sampler.Rminus1_last < sampler.learn_proposal_Rminus1_min:
             sampler.log.info("R-1 already better than learn_proposal_Rminus1_min.")
         else:
-            try:
-                for chain in chains:
-                    chain.proposer.set_covariance(mean_of_covs)
+            proposal = _proposal_covariance(mean_of_covs)
+            updated = False
+            if proposal is not None:
+                try:
+                    for chain in chains:
+                        chain.proposer.set_covariance(proposal)
+                    updated = True
+                except LoggedError:
+                    updated = False
+            if updated:
                 sampler.proposer = chains[0].proposer
                 sampler.log.info("Updated the shared proposal covariance.")
-            except LoggedError:
+            else:
                 sampler.log.info(
                     "Proposal covariance update rejected (not positive definite)."
                 )
+    sampler.burn_in_left = chains[0].burn_in_left
     sampler.i_learn += 1
     sampler.write_checkpoint()
 

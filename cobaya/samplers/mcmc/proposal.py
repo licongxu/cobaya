@@ -241,16 +241,24 @@ class BlockedProposer(HasLogger):
                 self.d(),
             )
         if not (
-            np.allclose(propose_matrix.T, propose_matrix)
-            and np.all(np.linalg.eigvals(propose_matrix) > 0)
+            np.all(np.isfinite(propose_matrix))
+            and np.allclose(propose_matrix.T, propose_matrix)
+            and np.all(np.diag(propose_matrix) > 0)
         ):
             raise LoggedError(
                 self.log,
                 "The given covmat is not a positive-definite, symmetric square matrix.",
             )
-        self.propose_matrix = propose_matrix.copy()
-        propose_matrix_j_sorted = self.propose_matrix[np.ix_(self.i_of_j, self.i_of_j)]
-        sigmas_diag, L = choleskyL_corr(propose_matrix_j_sorted)
+        propose_matrix_copy = propose_matrix.copy()
+        propose_matrix_j_sorted = propose_matrix_copy[np.ix_(self.i_of_j, self.i_of_j)]
+        try:
+            sigmas_diag, L = choleskyL_corr(propose_matrix_j_sorted)
+        except np.linalg.LinAlgError as excpt:
+            raise LoggedError(
+                self.log,
+                "The given covmat is not a positive-definite, symmetric square matrix.",
+            ) from excpt
+        self.propose_matrix = propose_matrix_copy
         # Store the basis as transformation matrices
         self.transform = []
         for j_start, bp in zip(self.j_start, self.proposer):
